@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import random
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -73,10 +74,20 @@ class Disk(unittest.TestCase):
                 out.writerow(header)
                 out.writerows(records)
 
+    def test_csv_nul_handling(self):
+        # Python 3.10 rejects NUL before a record can reach normalization.
+        self.a.write_bytes(b"id\nA\x00B\n")
+        if sys.version_info < (3, 11):
+            with self.assertRaises((csv.Error, ValueError)):
+                k.read(self.a, ["id"])
+        else:
+            self.assertEqual(k.read(self.a, ["id"]), {("A\0B",): 1})
+
     def test_all_subsets_parity(self):
         rng = random.Random(313)
         pool = ["X", "x", "x ", "ß", "SS", "İ", "i", "ı", "1", "01", "１",
-                "0", "  ", "", 'a,"b', "a\nb", "A\0B", "😄", "a|b", "é", "é"]
+                "0", "  ", "", 'a,"b', "a\nb", "A\0B" if sys.version_info >= (3, 11) else "A\x01B",
+                "😄", "a|b", "é", "é"]
         for _ in range(12):
             data = [[(rng.choice(pool), rng.choice(pool)) for _ in range(80)]
                     for _ in range(2)]

@@ -2,6 +2,8 @@
 
 **See what you would merge by cleaning CSV identifiers.** Compare two tables as strings before changing either one. No data rows are joined or uploaded. Each scenario counts exact matches lost, new row pairs, and matches involving collapsed spellings.
 
+Python 3.10 rejects embedded NUL bytes in CSV records. Use Python 3.11 or newer for files containing these characters.
+
     python keyfriction.py examples/orders.csv examples/catalog.csv --left-key code --rules trim fold zeros --all
 
 The baseline matches one order. Trim alone matches two. All three rules match five, but three new pairs come from groups with multiple spellings. The codes 001 and 1 may refer to different products. Inspect with `--show-keys` only where printing raw identifiers is acceptable.
