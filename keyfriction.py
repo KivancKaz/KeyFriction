@@ -13,7 +13,7 @@ from pathlib import Path
 from operator import itemgetter
 from tempfile import TemporaryDirectory
 
-__version__ = "0.650.0"
+__version__ = "0.651.0"
 
 
 def _keys(path, columns, delimiter, audit=None, label=None):
@@ -1150,7 +1150,18 @@ def main(argv=None):
                         help="List supported JSON profile settings and exit")
     parser.add_argument("--profile", type=Path, help="Read a schema 1 JSON profile")
     parser.add_argument("--join-sizes", action="store_true", help="Estimate inner, outer, semi and anti join sizes")
+    parser.add_argument("--join-limit", action="append", default=[], metavar="TYPE=N",
+                        help="Fail when a scenario exceeds an output row limit (repeatable)")
     args = parser.parse_args(argv)
+    join_limits = {}
+    for spec in args.join_limit:
+        kind, _, value = spec.partition("=")
+        if (kind not in ("inner", "left", "right", "full", "left_semi", "left_anti")
+                or kind in join_limits or not value.isascii() or not value.isdecimal() or len(value) > 30):
+            parser.error("Expected distinct join types with nonnegative integer limits")
+        join_limits[kind] = int(value)
+    if join_limits:
+        args.join_sizes = True
     apply_profile(parser, args)
     limits = parse_limits(parser, args)
     baseline = load_baseline(parser, args, limits)
@@ -1191,6 +1202,10 @@ def main(argv=None):
             violations = {key: value for key, value in values.items()
                           if (limit := getattr(args, "max_" + key)) is not None
                           and value > limit}
+            if join_limits:
+                counts = join_sizes(row)
+                violations.update({"join_" + k: counts[k] for k, cap in join_limits.items()
+                                   if counts[k] > cap})
             if violations:
                 row["violations"] = violations
         if args.coverage:
