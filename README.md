@@ -1,5 +1,7 @@
 # KeyFriction
 
+**0.650.0** · Use `--join-sizes` to compare inner, left, right, full, left semi and left anti row counts per scenario without materializing joins. Empty key components are unmatched and retained on the appropriate outer side. The flag also works with --disk and --summary.
+
 **See what you would merge by cleaning CSV identifiers.** Compare two tables as strings before changing either one. No data rows are joined or uploaded. Each scenario counts exact matches lost, new row pairs, and matches involving collapsed spellings.
 
 Python 3.10 rejects embedded NUL bytes in CSV records. Use Python 3.11 or newer for files containing these characters.

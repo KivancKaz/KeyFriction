@@ -13,7 +13,7 @@ from pathlib import Path
 from operator import itemgetter
 from tempfile import TemporaryDirectory
 
-__version__ = "0.499.0"
+__version__ = "0.650.0"
 
 
 def _keys(path, columns, delimiter, audit=None, label=None):
@@ -1049,6 +1049,16 @@ def evaluate_limits(limits, measurements, baseline):
     return results
 
 
+def join_sizes(row):
+    """Predict output cardinalities with invalid keys kept as unmatched rows."""
+    left = row["left_only"] + row["skipped_left"]
+    right = row["right_only"] + row["skipped_right"]
+    pairs = row["pairs"]
+    return dict(inner=pairs, left=pairs + left, right=pairs + right,
+                full=pairs + left + right, left_semi=row["matched_left"],
+                left_anti=left)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="keyfriction", description=__doc__, allow_abbrev=False)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -1139,6 +1149,7 @@ def main(argv=None):
     parser.add_argument("--profile-help", nargs=0, action=ProfileHelp,
                         help="List supported JSON profile settings and exit")
     parser.add_argument("--profile", type=Path, help="Read a schema 1 JSON profile")
+    parser.add_argument("--join-sizes", action="store_true", help="Estimate inner, outer, semi and anti join sizes")
     args = parser.parse_args(argv)
     apply_profile(parser, args)
     limits = parse_limits(parser, args)
@@ -1212,6 +1223,11 @@ def main(argv=None):
             verdicts = evaluate_limits(limits, measurements, baseline)
             if any(r["status"] != "pass" for r in verdicts):
                 status = 1
+        if args.join_sizes:
+            sizes = [dict(rules=r["rules"], **join_sizes(r)) for r in rows]
+            if not args.summary:
+                for row, item in zip(rows, sizes):
+                    row["join_sizes"] = item
         if args.summary:
             rows = summarize(rows, status)
         if args.metric:
@@ -1224,6 +1240,8 @@ def main(argv=None):
             rows["audit"] = audit.report(args.summary)
         if limits:
             rows["limits"] = verdicts
+        if args.join_sizes and args.summary:
+            rows["join_sizes"] = sizes
         if args.budgets:
             rows["audit"]["verdicts"] = decisions
         if args.envelope:
