@@ -13,29 +13,111 @@ from pathlib import Path
 from operator import itemgetter
 from tempfile import TemporaryDirectory
 
-__version__ = "0.651.0"
+__version__ = "0.652.0"
 
 
-def _keys(path, columns, delimiter, audit=None, label=None):
+def decode_location(path, encoding):
+    """Find an absolute byte offset on the exceptional path only."""
+    import codecs
+    decoder = codecs.getincrementaldecoder(encoding)()
+    with open(path, "rb") as raw:
+        while True:
+            base = raw.tell() - len(decoder.getstate()[0])
+            block = raw.read(65536)
+            try:
+                decoder.decode(block, final=not block)
+            except UnicodeDecodeError as error:
+                return base + error.start
+            if not block:
+                return None
+
+
+def _keys(path, columns, delimiter, audit=None, label=None, skip=0, skip_blank=False, strict_headers=False):
+    try:
+        yield from _read_rows(path, columns, delimiter, audit, label, skip, skip_blank, strict_headers)
+    except UnicodeDecodeError as exc:
+        encoding = "utf-16" if exc.encoding.startswith("utf-16") else "utf-8"
+        offset = decode_location(path, encoding)
+        side = f"{label} table: " if label else ""
+        where = f" at byte offset {offset}" if offset is not None else ""
+        raise ValueError(f"{side}Invalid {encoding}{where}. Export as UTF-8 or BOM-marked UTF-16.") from None
+    except (ValueError, csv.Error) as exc:
+        if not label:
+            raise
+        raise ValueError(f"{label} table: {exc}") from exc
+
+
+def _read_rows(path, columns, delimiter, audit, label, skip, skip_blank, strict_headers):
     if not columns or len(set(columns)) != len(columns):
         raise ValueError("Choose distinct columns")
-    with open(path, encoding="utf-8-sig", newline="") as stream:
+    from io import TextIOWrapper
+    with ExitStack() as stack:
+        raw = stack.enter_context(open(path, "rb"))
+        prefix = raw.peek(4)[:4]
+        if prefix.startswith((b"\xff\xfe\0\0", b"\0\0\xfe\xff")):
+            raise ValueError("UTF-32 CSV is unsupported")
+        encoding = "utf-16" if prefix.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+        stream = stack.enter_context(TextIOWrapper(raw, encoding=encoding, newline=""))
+        if skip < 0:
+            raise ValueError("Negative preamble length")
+        for _ in range(skip):
+            if not stream.readline():
+                raise ValueError("Preamble exceeds file length")
         rows = csv.reader(stream, delimiter=delimiter, strict=True)
-        header = next(rows, [])
-        if len(set(header)) != len(header) or not set(columns) <= set(header):
-            raise ValueError("Missing or duplicate headers")
+        def records():
+            try:
+                for row in rows:
+                    if row or not skip_blank:
+                        yield row
+            except csv.Error as exc:
+                raise ValueError(f"CSV error at line {skip + rows.line_num}: {exc}") from exc
+
+        data = records()
+        header = next(data, [])
+        if not header:
+            raise ValueError("No CSV header record after preamble. Check skipped lines and blank records.")
+        if any("\0" in field for field in header):
+            raise ValueError("NUL in CSV header. Check for UTF-16 without a BOM or binary data.")
+        seen = {}
+        for position, name in enumerate(header, 1):
+            if strict_headers and not name.strip():
+                raise ValueError(f"Blank header at column {position}")
+            if name in seen:
+                raise ValueError(f"Duplicate header at columns {seen[name]} and {position}")
+            seen[name] = position
+        def folded(name):
+            return unicodedata.normalize("NFC", name.strip().casefold())
+        if strict_headers:
+            normalized = {}
+            for position, name in enumerate(header, 1):
+                key = folded(name)
+                if key in normalized:
+                    raise ValueError(f"Header collision after normalization at columns {normalized[key]} and {position}")
+                normalized[key] = position
+        missing = [str(i) for i, key in enumerate(columns, 1) if key not in seen]
+        if missing:
+            candidates = defaultdict(list)
+            for index, name in enumerate(header, 1):
+                candidates[folded(name)].append(index)
+            hints = []
+            for pos in missing:
+                hits = candidates.get(folded(columns[int(pos)-1]), [])
+                if hits:
+                    hints.append(f"key {pos} resembles column(s) " + ", ".join(map(str, hits[:5])))
+            suffix = ". " + ". ".join(hints) if hints else ""
+            raise ValueError("Missing header for requested key position(s) " + ", ".join(missing) + suffix)
         indexes = [header.index(k) for k in columns]
-        for number, row in enumerate(rows, 1):
+        for number, row in enumerate(data, 1):
             if len(row) != len(header):
-                raise ValueError(f"Uneven row ending at line {rows.line_num}")
+                raise ValueError(f"Uneven row ending at line {skip + rows.line_num}")
             if audit:
                 for column, index in zip(columns, indexes):
                     audit.check(row[index], side=label, record=number, column=column)
             yield tuple(row[i] for i in indexes)
 
 
-def read(path, columns, delimiter=",", *, audit=None, label=None):
-    return Counter(_keys(path, columns, delimiter, audit, label))
+def read(path, columns, delimiter=",", *, audit=None, label=None, skip=0, skip_blank=False, strict_headers=False):
+    return Counter(_keys(path, columns, delimiter, audit, label, skip, skip_blank, strict_headers))
 
 
 def transform(value, rules):
@@ -84,6 +166,7 @@ GROUP_METRICS = ("left_only", "right_only", "left_duplicates", "right_duplicates
 
 def _measure(stats, left, right):
     """Count valid key groups including one-sided rows, before dropping nonmatches."""
+    stats["matched_right"] = stats.get("matched_right",0) + (right if left else 0)
     stats["left_only"] += left if not right else 0
     stats["right_only"] += right if not left else 0
     stats["left_duplicates"] += int(left > 1)
@@ -95,9 +178,9 @@ def _measure(stats, left, right):
 
 def _summary(groups, rules, reveal, limit):
     """Reduce one normalized group at a time, one record per original key."""
-    total = matched = ambiguous = gained = changed = 0
+    total = matched = ambiguous = gained = changed = lost_left = lost_right = 0
     fanout = new_fanout = skipped_left = skipped_right = 0
-    stats = dict.fromkeys(GROUP_METRICS, 0)
+    stats = dict.fromkeys((*GROUP_METRICS,"matched_right"), 0)
     many_groups = many_pairs = 0
     examples = []
     for valid, variants in groups:
@@ -109,6 +192,10 @@ def _summary(groups, rules, reveal, limit):
             lvar += x > 0
             rvar += y > 0
             same += x * y
+            if not valid and y and all(key):
+                lost_left += x
+                if x:
+                    lost_right += y
             if y > 1:
                 already_many += x
             if reveal and limit and valid:
@@ -146,7 +233,7 @@ def _summary(groups, rules, reveal, limit):
                 rank = (same - n, str(item))
                 _sample(examples, (rank, item), limit, itemgetter(0))
     return dict(**stats, rules=list(rules), pairs=total, matched_left=matched,
-                new_pairs=gained, ambiguous_new_pairs=ambiguous,
+                lost_matched_left=lost_left, lost_matched_right=lost_right, new_pairs=gained, ambiguous_new_pairs=ambiguous,
                 many_to_many_groups=many_groups, many_to_many_pairs=many_pairs,
                 fanout_left=fanout, new_fanout_left=new_fanout,
                 skipped_left=skipped_left, skipped_right=skipped_right,
@@ -155,7 +242,7 @@ def _summary(groups, rules, reveal, limit):
 
 def _exact(records):
     # A distinct original key is already a complete baseline group.
-    stats = dict.fromkeys(GROUP_METRICS, 0)
+    stats = dict.fromkeys((*GROUP_METRICS,"matched_right"), 0)
     many_groups = many_pairs = 0
     matched = pairs = fanout = skip_l = skip_r = 0
     for key, x, y in records:
@@ -172,7 +259,7 @@ def _exact(records):
             matched += x
             if y > 1:
                 fanout += x
-    return dict(**stats, rules=[], pairs=pairs, matched_left=matched, new_pairs=0,
+    return dict(**stats, rules=[], lost_matched_left=0, lost_matched_right=0, pairs=pairs, matched_left=matched, new_pairs=0,
                 ambiguous_new_pairs=0, many_to_many_groups=many_groups,
                 many_to_many_pairs=many_pairs, fanout_left=fanout, new_fanout_left=0,
                 skipped_left=skip_l, skipped_right=skip_r, changed_groups=0, examples=[])
@@ -207,16 +294,46 @@ def report(left, right, rules, reveal=False, limit=5, *, protected=()):
     return _summary(_memory_groups(left, right, rules, protected), rules, reveal, limit)
 
 
-def _series(run, rules, grid):
+def _series(run, rules, grid, order_check=False):
     rules = tuple(rules)
     choices = (chain.from_iterable(combinations(rules, n) for n in range(len(rules)+1))
                if grid else (rules[:n] for n in range(len(rules)+1)))
     rows = []
+    by_rules = {}
     for subset in choices:
         row = run(subset)
         baseline = rows[0]["pairs"] if rows else row["pairs"]
         row["lost_exact_pairs"] = baseline - row["pairs"] + row["new_pairs"]
+        base_right = rows[0]["matched_right"] if rows else row["matched_right"]
+        row["gained_matched_right"] = row["matched_right"]-base_right+row["lost_matched_right"]
+        originally_matched = rows[0]["matched_left"] if rows else row["matched_left"]
+        row["gained_matched_left"] = row["matched_left"] - originally_matched + row["lost_matched_left"]
+        if subset:
+            previous = by_rules[subset[:-1]]
+            row["last_step"] = dict(rule=subset[-1],
+                                    matched_delta=row["matched_left"]-previous["matched_left"],
+                                    lost_delta=row["lost_matched_left"]-previous["lost_matched_left"],
+                                    pairs_delta=row["pairs"]-previous["pairs"])
+        by_rules[subset] = row
         rows.append(row)
+    if order_check and len(rules) >= 2:
+        forward = by_rules[rules]
+        reverse = run(rules[::-1])
+        forward["reverse_order"] = dict(rules=list(rules[::-1]), differences={
+            key:reverse[key]-forward[key] for key in ("pairs","matched_left",
+                 "ambiguous_new_pairs","skipped_left","skipped_right","lost_matched_left")
+        })
+        swaps = []
+        for i in range(len(rules)-1):
+            swapped = rules[:i] + rules[i:i+2][::-1] + rules[i+2:]
+            alternative = reverse if swapped == rules[::-1] else run(swapped)
+            delta = {key:alternative[key]-forward[key] for key in
+                     ("pairs","matched_left","ambiguous_new_pairs","lost_matched_left",
+                      "left_duplicates","right_duplicates","many_to_many_groups")}
+            if any(delta.values()):
+                swaps.append(dict(index=i, rules=list(swapped), differences=delta,
+                                  before=cardinality(forward), after=cardinality(alternative)))
+        forward["reverse_order"]["impactful_swaps"] = swaps
     if grid:
         def costs(r):
             return (-r["matched_left"], r["ambiguous_new_pairs"], r["lost_exact_pairs"],
@@ -230,20 +347,20 @@ def _series(run, rules, grid):
     return rows
 
 
-def compare(left, right, rules, reveal=False, limit=5, *, protected=()):
-    return _series(lambda subset: report(left, right, subset, reveal, limit, protected=protected), rules, False)
+def compare(left, right, rules, reveal=False, limit=5, *, protected=(), order_check=False):
+    return _series(lambda subset: report(left, right, subset, reveal, limit, protected=protected), rules, False, order_check)
 
 
 RULES = ("trim", "nfkc", "fold", "zeros", "nfc", "spaces")
 
 
-def scenarios(left, right, rules, reveal=False, limit=5, *, protected=()):
-    return _series(lambda subset: report(left, right, subset, reveal, limit, protected=protected), rules, True)
+def scenarios(left, right, rules, reveal=False, limit=5, *, protected=(), order_check=False):
+    return _series(lambda subset: report(left, right, subset, reveal, limit, protected=protected), rules, True, order_check)
 
 
-def _load(db, path, columns, delimiter, side, audit=None):
+def _load(db, path, columns, delimiter, side, audit=None, skip=0, skip_blank=False, strict_headers=False):
     counts = (1, 0) if side == 0 else (0, 1)
-    rows = ((json.dumps(key), *counts) for key in _keys(path, columns, delimiter, audit, ("left", "right")[side]))
+    rows = ((json.dumps(key), *counts) for key in _keys(path, columns, delimiter, audit, ("left", "right")[side], skip, skip_blank, strict_headers))
     db.executemany("""INSERT INTO counts VALUES (?, ?, ?)
         ON CONFLICT(raw) DO UPDATE SET l=l+excluded.l, r=r+excluded.r""", rows)
 
@@ -264,7 +381,7 @@ def _disk_groups(db, rules, protected=()):
 
 
 def disk_compare(left, right, left_key, right_key, rules, delimiter=",",
-                 grid=False, reveal=False, limit=5, *, protected=(), audit=None):
+                 grid=False, reveal=False, limit=5, *, protected=(), audit=None, right_delimiter=None, skip_left=0, skip_right=0, skip_blank=False, strict_headers=False, order_check=False):
     """Read each CSV once. Keep counts and the current scenario on disk."""
     try:
         import sqlite3
@@ -280,8 +397,8 @@ def disk_compare(left, right, left_key, right_key, rules, delimiter=",",
             db.execute("CREATE TABLE counts(raw TEXT PRIMARY KEY,l INTEGER,r INTEGER) WITHOUT ROWID")
             db.execute("""CREATE TABLE stage(norm TEXT,raw TEXT,l INTEGER,r INTEGER,
                           PRIMARY KEY(norm,raw)) WITHOUT ROWID""")
-            _load(db, left, left_key, delimiter, 0, audit)
-            _load(db, right, right_key, delimiter, 1, audit)
+            _load(db, left, left_key, delimiter, 0, audit, skip_left, skip_blank, strict_headers)
+            _load(db, right, right_key, delimiter if right_delimiter is None else right_delimiter, 1, audit, skip_right, skip_blank, strict_headers)
             db.commit()
 
             def run(subset):
@@ -292,7 +409,7 @@ def disk_compare(left, right, left_key, right_key, rules, delimiter=",",
                 db.commit()
                 return result
 
-            return _series(run, rules, grid)
+            return _series(run, rules, grid, order_check)
     except sqlite3.Error as exc:
         raise ValueError(f"Temporary SQLite storage: {exc}") from exc
 
@@ -314,6 +431,13 @@ def _write_outputs(report, destination, *, compact=False):
         rollback.pop_all()
 
 
+def expansion_limit(value):
+    from fractions import Fraction
+    if not re.fullmatch(r"[0-9]{1,16}(?:\.[0-9]{1,9})?",value):
+        raise argparse.ArgumentTypeError("Expected a decimal factor with up to nine fractional digits")
+    return Fraction(value)
+
+
 def nonnegative(value):
     number = int(value)
     if number < 0:
@@ -325,8 +449,112 @@ def coverage(row):
     matched = row["matched_left"]
     valid = matched + row["left_only"]
     total = valid + row["skipped_left"]
-    return dict(left_rows=total, valid_rows=valid, all_rate=matched / total if total else None,
+    right = row["matched_right"]
+    usable = right+row["right_only"]
+    population = usable+row["skipped_right"]
+    return dict(right_rows=population, right_valid_rows=usable,
+                right_all_rate=right/population if population else None,
+                right_valid_rate=right/usable if usable else None,
+                left_rows=total, valid_rows=valid, all_rate=matched / total if total else None,
                 valid_rate=matched / valid if valid else None)
+
+
+def column_changes(left, right, rules, protected):
+    changes = []
+    for i,(a,b) in enumerate(zip(left,right)):
+        if a == b or i in protected:
+            continue
+        for step, rule in enumerate(rules,1):
+            a,b = transform(a,[rule]), transform(b,[rule])
+            if a == b:
+                changes.append(dict(position=i+1,step=step,rule=rule))
+                break
+    return changes
+
+
+def explain_pair(example, rules, protected):
+    """Trace the first sampled pair, which may already be an exact match."""
+    left, right = tuple(example["left"][0]), tuple(example["right"][0])
+    first = 0 if left == right else None
+    lsteps, rsteps = [], []
+    for index, rule in enumerate(rules,1):
+        a = _normalize(left, [rule], protected)
+        b = _normalize(right, [rule], protected)
+        if a != left:
+            lsteps.append(dict(rule=rule,key=a))
+        if b != right:
+            rsteps.append(dict(rule=rule,key=b))
+        if first is None and a == b:
+            first = index
+        left, right = a,b
+    example.update(first_left_steps=lsteps, first_right_steps=rsteps, first_equal_step=first)
+
+
+def match_retention(row, baseline):
+    matched = baseline["matched_left"]
+    unmatched = baseline["left_only"] + baseline["skipped_left"]
+    kept = matched - row["lost_matched_left"]
+    return dict(retained_left=kept, retention_rate=kept/matched if matched else None,
+                recovery_rate=row["gained_matched_left"]/unmatched if unmatched else None)
+
+
+def retention_failures(rows):
+    """Find the first passing-to-failing transition on each evaluated prefix path."""
+    index = {tuple(r["rules"]):r["retention_checks"] for r in rows}
+    transitions = []
+    for rules,checks in index.items():
+        for side,check in checks.items():
+            if rules and not check["passed"] and index[rules[:-1]][side]["passed"]:
+                transitions.append(dict(rules=list(rules),side=side,shortfall=check["shortfall"]))
+    return transitions
+
+
+def retention_coverage(rows):
+    """Count passing and failing tested scenarios per side and jointly."""
+    by_side = {}
+    for side in rows[0]["retention_checks"]:
+        passed = sum(r["retention_checks"][side]["passed"] for r in rows)
+        by_side[side] = dict(passed=passed,failed=len(rows)-passed)
+    joint = sum(all(c["passed"] for c in r["retention_checks"].values()) for r in rows)
+    return dict(tested=len(rows),joint_passed=joint,joint_failed=len(rows)-joint,by_side=by_side)
+
+
+def closest_retention(rows):
+    """Return the tightest signed retention margin, including still-passing scenarios."""
+    closest = {}
+    for side in rows[0]["retention_checks"]:
+        row = min(rows,key=lambda r:(r["retention_checks"][side]["margin"],len(r["rules"]),tuple(r["rules"])))
+        closest[side] = dict(rules=row["rules"],**row["retention_checks"][side])
+    return closest
+
+
+def worst_retention(rows):
+    """Report the largest shortfall on each configured side; ties prefer the shortest path."""
+    worst = {}
+    for side in rows[0]["retention_checks"]:
+        candidate = min(rows, key=lambda r:(-r["retention_checks"][side]["shortfall"],len(r["rules"]),tuple(r["rules"])))
+        worst[side] = dict(rules=candidate["rules"], **candidate["retention_checks"][side])
+    return worst
+
+
+def retention_check(row, baseline, side, pct, min_rows=None):
+    original = baseline["matched_"+side]
+    required = max((original*(pct or 0)+99)//100,min_rows or 0)
+    retained = original-row["lost_matched_"+side]
+    result=dict(percent=pct,original=original,required=required,retained=retained,
+                shortfall=max(0,required-retained),margin=retained-required,passed=retained>=required)
+    if min_rows is not None:
+        result["minimum_rows"]=min_rows
+    return result
+
+
+def right_match_retention(row, baseline):
+    previous_right = baseline["matched_right"]
+    remaining_right = previous_right-row["lost_matched_right"]
+    unmatched_right = baseline["right_only"]+baseline["skipped_right"]
+    return dict(retained_right=remaining_right,
+                right_retention_rate=remaining_right/previous_right if previous_right else None,
+                right_recovery_rate=row["gained_matched_right"]/unmatched_right if unmatched_right else None)
 
 
 def delta(current, reference):
@@ -359,10 +587,144 @@ def risk_reasons(row):
             if row[name] > 0]
 
 
+def pair_effects(rows):
+    """Two-rule contrasts with all other transformations disabled."""
+    indexed = {tuple(r["rules"]):r for r in rows}
+    result = []
+    for rules, row in indexed.items():
+        if len(rules) != 2:
+            continue
+        a,b = rules
+        if (a,) not in indexed or (b,) not in indexed:
+            continue
+        extra = {k:row[k]-indexed[a,][k]-indexed[b,][k]+indexed[()][k]
+                 for k in ("matched_left","pairs","ambiguous_new_pairs")}
+        if any(extra.values()):
+            result.append(dict(rules=list(rules),interaction=extra))
+    return result
+
+
+def rule_effects(rows):
+    """Compare each rule with and without it, preserving other rule order."""
+    index = {tuple(r["rules"]):r for r in rows}
+    result = {}
+    for rules, row in index.items():
+        for i, rule in enumerate(rules):
+            prior = index.get(rules[:i]+rules[i+1:])
+            if prior is None:
+                continue
+            stats = result.setdefault(rule,dict(contexts=0,improved=0,worsened=0,
+                                                increased_ambiguity=0, min_delta=None,max_delta=None))
+            change = row["matched_left"]-prior["matched_left"]
+            stats["contexts"] += 1
+            stats["improved"] += int(change>0)
+            stats["worsened"] += int(change<0)
+            stats["increased_ambiguity"] += int(row["ambiguous_new_pairs"]>prior["ambiguous_new_pairs"])
+            for field,op in (("min_delta",min),("max_delta",max)):
+                stats[field] = change if stats[field] is None else op(stats[field],change)
+    return result
+
+
+def uniqueness_steps(rows):
+    """Compare each evaluated scenario only to its immediate prefix."""
+    index = {tuple(row["rules"]):row for row in rows}
+    result = []
+    for rules, row in index.items():
+        if not rules:
+            continue
+        for side in ("left","right"):
+            key = side+"_duplicates"
+            earlier = index[rules[:-1]][key]
+            if bool(earlier) != bool(row[key]):
+                result.append(dict(rules=list(rules),side=side,
+                                   change="lost" if row[key] else "restored",
+                                   before=earlier,after=row[key]))
+    return result
+
+
+def expansion(row):
+    """Extra inner-join rows beyond one output per matched source row."""
+    result = {}
+    for side in ("left","right"):
+        matched = row["matched_"+side]
+        result[side] = dict(extra_rows=row["pairs"]-matched,
+                            factor=row["pairs"]/matched if matched else None)
+    return result
+
+
+def expansion_steps(rows):
+    """Compare extra output volume with the immediate rule prefix."""
+    index = {tuple(row["rules"]):row for row in rows}
+    result = []
+    for rules,row in index.items():
+        if not rules:
+            continue
+        previous = index[rules[:-1]]
+        change = {side:(row["pairs"]-row["matched_"+side])-
+                  (previous["pairs"]-previous["matched_"+side]) for side in ("left","right")}
+        if any(change.values()):
+            result.append(dict(rules=list(rules),extra_delta=change))
+    return result
+
+
+def unmatched_changes(rows):
+    """Separate invalid keys from valid unmatched rows for each prefix."""
+    index = {tuple(row["rules"]):row for row in rows}
+    changes = []
+    for rules,row in index.items():
+        if not rules:
+            continue
+        old = index[rules[:-1]]
+        for side in ("left","right"):
+            valid = row[side+"_only"]-old[side+"_only"]
+            invalid = row["skipped_"+side]-old["skipped_"+side]
+            if valid or invalid:
+                changes.append(dict(rules=list(rules),side=side,valid_only_delta=valid,
+                                    skipped_delta=invalid,unmatched_delta=valid+invalid))
+    return changes
+
+
+def peak_expansion(rows):
+    from fractions import Fraction
+    peaks = {}
+    for side in ("left","right"):
+        field = "matched_"+side
+        row = min((r for r in rows if r[field]), default=None,
+                  key=lambda r:(-Fraction(r["pairs"],r[field]),len(r["rules"]),r["rules"]))
+        peaks[side] = (dict(rules=row["rules"],pairs=row["pairs"],matched=row[field],
+                            **expansion(row)[side]) if row else None)
+    return peaks
+
+
+def coverage_lows(rows):
+    """Prefer shorter pipelines on ties and exclude undefined rates."""
+    result = {}
+    for key in ("all_rate","valid_rate","right_all_rate","right_valid_rate"):
+        low = min((r for r in rows if r["coverage"][key] is not None),
+                  key=lambda r:(r["coverage"][key],len(r["rules"]),r["rules"]),default=None)
+        result[key] = dict(rate=low["coverage"][key],rules=low["rules"]) if low else None
+    return result
+
+
+def step_risks(rows):
+    """Keep rule contexts separate: grid scenarios overlap."""
+    changes = [dict(rules=row["rules"], **row["last_step"]) for row in rows
+               if row.get("last_step", {}).get("lost_delta",0)>0]
+    return sorted(changes, key=lambda x: (-x["lost_delta"], x["rules"]))
+
+
 def summarize(rows, status):
+    match_bounds={}
+    for side in ("left","right"):
+        field="matched_"+side
+        low=min(rows,key=lambda r:(r[field],len(r["rules"]),tuple(r["rules"])))
+        high=min(rows,key=lambda r:(-r[field],len(r["rules"]),tuple(r["rules"])))
+        match_bounds[side]=dict(minimum=low[field],minimum_rules=low["rules"],
+                               maximum=high[field],maximum_rules=high["rules"])
     return dict(exit_code=status, scenarios=len(rows), baseline_pairs=rows[0]["pairs"],
                 max_pairs=max(r["pairs"] for r in rows),
                 max_matched_left=max(r["matched_left"] for r in rows),
+                match_bounds=match_bounds,
                 risk_scenarios=sum(bool(risk_reasons(r)) for r in rows),
                 violations=sorted({k for r in rows for k in r.get("violations", {})}))
 
@@ -1049,14 +1411,14 @@ def evaluate_limits(limits, measurements, baseline):
     return results
 
 
-def join_sizes(row):
+def join_sizes(row, *, include_right_anti=False):
     """Predict output cardinalities with invalid keys kept as unmatched rows."""
     left = row["left_only"] + row["skipped_left"]
     right = row["right_only"] + row["skipped_right"]
     pairs = row["pairs"]
     return dict(inner=pairs, left=pairs + left, right=pairs + right,
                 full=pairs + left + right, left_semi=row["matched_left"],
-                left_anti=left)
+                left_anti=left, **({"right_anti":right,"right_semi":row["matched_right"]} if include_right_anti else {}))
 
 
 def main(argv=None):
@@ -1114,6 +1476,8 @@ def main(argv=None):
                         help="Compare each scenario to its prefix without the final rule")
     parser.add_argument("--protect-key", action="append", default=[], metavar="COLUMN",
                         help="Skip normalization for this left key and its right counterpart")
+    parser.add_argument("--preserve-unique",choices=("left","right","both"),
+                        help="Fail when a previously unique side acquires duplicate keys")
     parser.add_argument("--cardinality", action="store_true",
                         help="Describe key uniqueness on both sides for each scenario")
     parser.add_argument("--shortlist", action="store_true",
@@ -1152,11 +1516,45 @@ def main(argv=None):
     parser.add_argument("--join-sizes", action="store_true", help="Estimate inner, outer, semi and anti join sizes")
     parser.add_argument("--join-limit", action="append", default=[], metavar="TYPE=N",
                         help="Fail when a scenario exceeds an output row limit (repeatable)")
+    parser.add_argument("--right-delimiter", help="Override the separator for the right table only")
+    for side in ("left", "right"):
+        parser.add_argument("--skip-" + side, type=int, default=0,
+                            help="Physical lines before the header")
+    parser.add_argument("--skip-blank", action="store_true", help="Ignore empty CSV records in both files")
+    parser.add_argument("--strict-headers", action="store_true",
+                        help="Reject collisions after trimming, case folding and NFC")
+    parser.add_argument("--require-data", action="store_true", help="Fail on header-only input tables")
+    parser.add_argument("--min-matched-right",type=nonnegative,
+                        help="Minimum right rows matched in each scenario, regardless of fan-out")
+    parser.add_argument("--min-matched-left", type=nonnegative,
+                        help="Minimum left rows matched in each scenario, regardless of fan-out")
+    parser.add_argument("--preserve-right-matches",action="store_true",
+                        help="Fail if an originally matched right row loses its match in any scenario")
+    parser.add_argument("--preserve-matches", action="store_true",
+                        help="Fail if any originally matched left row becomes unmatched")
+    parser.add_argument("--max-expansion",type=expansion_limit,
+                        help="Bound inner output per matched row on either side")
+    parser.add_argument("--min-valid-rows", type=nonnegative,
+                        help="Require N rows with usable keys on each side in each scenario")
+    parser.add_argument("--min-right-coverage", type=int,choices=range(101),metavar="PCT",
+                        help="Minimum matched percentage of all right rows, including skipped rows")
+    parser.add_argument("--min-right-retention-pct",type=int,choices=range(101),metavar="PCT",
+                        help="Minimum percentage of originally matched right rows still matched")
+    parser.add_argument("--min-retained-left",type=nonnegative,help="Absolute floor for originally matched left rows retained")
+    parser.add_argument("--min-retained-right",type=nonnegative,help="Absolute floor for originally matched right rows retained")
+    parser.add_argument("--min-retention-pct", type=int, help="Require this percent of original left matches")
+    parser.add_argument("--order-check", action="store_true", help="Compare full rule sequence against its reverse")
     args = parser.parse_args(argv)
+    if args.order_check and len(args.rules) < 2:
+        parser.error("--order-check requires two or more rules")
+    if args.min_retention_pct is not None and not 0 <= args.min_retention_pct <= 100:
+        parser.error("--min-retention-pct requires 0 through 100")
+    if min(args.skip_left, args.skip_right) < 0:
+        parser.error("Preamble lengths must be nonnegative")
     join_limits = {}
     for spec in args.join_limit:
         kind, _, value = spec.partition("=")
-        if (kind not in ("inner", "left", "right", "full", "left_semi", "left_anti")
+        if (kind not in ("inner", "left", "right", "full", "left_semi", "left_anti", "right_anti", "right_semi")
                 or kind in join_limits or not value.isascii() or not value.isdecimal() or len(value) > 30):
             parser.error("Expected distinct join types with nonnegative integer limits")
         join_limits[kind] = int(value)
@@ -1176,17 +1574,36 @@ def main(argv=None):
     protected = frozenset(args.left_key.index(k) for k in args.protect_key)
     if args.delimiter is None:
         args.delimiter = ","
+    if args.right_delimiter is None:
+        args.right_delimiter = args.delimiter
+    if len(args.right_delimiter) != 1 or args.right_delimiter in "\r\n\0":
+        parser.error("Expected one right delimiter character")
     if len(args.delimiter) != 1 or args.delimiter in "\r\n\0":
         parser.error("Expected one delimiter character")
     try:
         if args.disk:
             rows = disk_compare(args.left, args.right, args.left_key, keys, args.rules,
-                                args.delimiter, args.all, args.show_keys, protected=protected, audit=audit)
+                                args.delimiter, args.all, args.show_keys, protected=protected, audit=audit,
+                                order_check=args.order_check, right_delimiter=args.right_delimiter, skip_left=args.skip_left, skip_right=args.skip_right, skip_blank=args.skip_blank, strict_headers=args.strict_headers)
         else:
-            a = read(args.left, args.left_key, args.delimiter, audit=audit, label="left")
-            b = read(args.right, keys, args.delimiter, audit=audit, label="right")
+            a = read(args.left, args.left_key, args.delimiter, audit=audit, label="left", skip=args.skip_left, skip_blank=args.skip_blank, strict_headers=args.strict_headers)
+            b = read(args.right, keys, args.right_delimiter, audit=audit, label="right", skip=args.skip_right, skip_blank=args.skip_blank, strict_headers=args.strict_headers)
             analyze = scenarios if args.all else compare
-            rows = analyze(a, b, args.rules, args.show_keys, protected=protected)
+            rows = analyze(a,b,args.rules,args.show_keys,protected=protected,order_check=args.order_check)
+        if args.show_keys:
+            for row in rows:
+                for example in row["examples"]:
+                    explain_pair(example, row["rules"], protected)
+                    # A group with new pairs has distinct sampled keys on
+                    # opposite sides, even when both first samples coincide.
+                    for left, right in ((l,r) for l in example["left"] for r in example["right"]):
+                        if left != right:
+                            witness = dict(left=[left],right=[right])
+                            explain_pair(witness, row["rules"], protected)
+                            example["converged_columns"] = column_changes(left,right,row["rules"],protected)
+                            example["new_match"] = dict(left=left, right=right,
+                                                        step=witness["first_equal_step"])
+                            break
         if protected:
             for row in rows:
                 row["protected_keys"] = [dict(left=args.left_key[i], right=keys[i])
@@ -1202,8 +1619,49 @@ def main(argv=None):
             violations = {key: value for key, value in values.items()
                           if (limit := getattr(args, "max_" + key)) is not None
                           and value > limit}
+            if args.preserve_unique:
+                for side in ("left","right"):
+                    key = side+"_duplicates"
+                    if args.preserve_unique in (side,"both") and not rows[0][key] and row[key]:
+                        violations[side+"_uniqueness_lost"] = row[key]
+            if args.min_right_coverage is not None:
+                population = row["matched_right"] + row["right_only"] + row["skipped_right"]
+                needed = (population*args.min_right_coverage+99)//100
+                if needed > row["matched_right"]:
+                    violations["right_coverage_shortfall"] = needed-row["matched_right"]
+            for side,pct,floor in (("left",args.min_retention_pct,args.min_retained_left),
+                                   ("right",args.min_right_retention_pct,args.min_retained_right)):
+                if pct is None and floor is None:
+                    continue
+                check = retention_check(row,rows[0],side,pct,floor)
+                row.setdefault("retention_checks",{})[side] = check
+                if not check["passed"]:
+                    key = "retention_shortfall" if side=="left" else "right_retention_shortfall"
+                    violations[key] = check["shortfall"]
+            if args.preserve_right_matches and row["lost_matched_right"]:
+                violations["lost_matched_right"] = row["lost_matched_right"]
+            if args.preserve_matches and row["lost_matched_left"]:
+                violations["lost_matched_left"] = row["lost_matched_left"]
+            for side,minimum in (("left",args.min_matched_left),("right",args.min_matched_right)):
+                matched=row["matched_"+side]
+                if minimum is not None and matched<minimum:
+                    violations["matched_"+side+"_shortfall"]=minimum-matched
+            if args.max_expansion is not None:
+                for side in ("left","right"):
+                    cap = args.max_expansion*row["matched_"+side]
+                    if row["pairs"] > cap:
+                        violations[side+"_extra_over_limit"] = row["pairs"]-int(cap)
+            if args.min_valid_rows is not None:
+                for side in ("left","right"):
+                    valid = row["matched_"+side]+row[side+"_only"]
+                    if valid < args.min_valid_rows:
+                        violations[side+"_valid_shortfall"] = args.min_valid_rows-valid
+            if args.require_data and not row["pairs"]:
+                for side in ("left", "right"):
+                    if not row[side+"_only"] and not row["skipped_"+side]:
+                        violations["empty_"+side] = 1
             if join_limits:
-                counts = join_sizes(row)
+                counts = join_sizes(row,include_right_anti=True)
                 violations.update({"join_" + k: counts[k] for k, cap in join_limits.items()
                                    if counts[k] > cap})
             if violations:
@@ -1211,6 +1669,9 @@ def main(argv=None):
         if args.coverage:
             for row in rows:
                 row["coverage"] = coverage(row)
+                row["coverage"]["expansion"] = expansion(row)
+                row["coverage"].update(match_retention(row, rows[0]))
+                row["coverage"].update(right_match_retention(row, rows[0]))
         if args.baseline_delta:
             for row in rows:
                 row["baseline_delta"] = delta(row, rows[0])
@@ -1219,6 +1680,11 @@ def main(argv=None):
         if args.cardinality:
             for row in rows:
                 row["cardinality"] = cardinality(row)
+                row["uniqueness_changes"] = {
+                    side: "lost" if row[side+"_duplicates"] else "restored"
+                    for side in ("left","right")
+                    if bool(rows[0][side+"_duplicates"]) != bool(row[side+"_duplicates"])
+                }
         if args.shortlist:
             for row in rows:
                 row["shortlisted"] = shortlist(row, rows[0])
@@ -1239,12 +1705,34 @@ def main(argv=None):
             if any(r["status"] != "pass" for r in verdicts):
                 status = 1
         if args.join_sizes:
-            sizes = [dict(rules=r["rules"], **join_sizes(r)) for r in rows]
+            sizes = [dict(rules=r["rules"], **join_sizes(r,include_right_anti=True)) for r in rows]
             if not args.summary:
                 for row, item in zip(rows, sizes):
                     row["join_sizes"] = item
         if args.summary:
-            rows = summarize(rows, status)
+            summary = summarize(rows, status)
+            if "retention_checks" in rows[0]:
+                summary["retention_failures"] = retention_failures(rows)
+                summary["worst_retention"] = worst_retention(rows)
+                summary["closest_retention"] = closest_retention(rows)
+                summary["retention_coverage"] = retention_coverage(rows)
+                summary["retention_checks"] = [dict(rules=r["rules"],**r["retention_checks"]) for r in rows]
+            if args.coverage:
+                summary["coverage"] = dict(exact=rows[0]["coverage"],final=rows[-1]["coverage"],
+                                           lows=coverage_lows(rows),peak_expansion=peak_expansion(rows),
+                                           expansion_steps=expansion_steps(rows),
+                                           unmatched_changes=unmatched_changes(rows))
+            if args.cardinality:
+                summary["uniqueness_steps"] = uniqueness_steps(rows)
+                summary["uniqueness_changes"] = rows[-1]["uniqueness_changes"]
+            if args.order_check:
+                summary["reverse_order"] = rows[-1]["reverse_order"]
+            if args.risk_reasons:
+                summary["loss_steps"] = step_risks(rows)
+                summary["rule_effects"] = rule_effects(rows)
+                if args.all:
+                    summary["pair_effects"] = pair_effects(rows)
+            rows = summary
         if args.metric:
             if not args.summary:
                 rows = dict(scenarios=rows)
