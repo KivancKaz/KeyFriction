@@ -2,6 +2,10 @@
 
 Release of the verified round-53 snapshot (53 development rounds).
 
+## Release compatibility fix
+
+- Make the CSV multiline fixture independent of operating-system newline conversion; assert the documented Python 3.10 CSV NUL limitation separately from newer versions. No runtime change.
+
 ## Changes
 
 - Override the right table separator with --right-delimiter ';'. The left table uses --delimiter or the default comma. Also works with --disk.

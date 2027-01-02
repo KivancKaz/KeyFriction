@@ -2,6 +2,7 @@ import io
 import tempfile
 import json
 import unittest
+import sys
 from contextlib import redirect_stdout
 from pathlib import Path
 from keyfriction import main
@@ -45,7 +46,7 @@ class Separators(unittest.TestCase):
         from keyfriction import read
         with tempfile.TemporaryDirectory() as d:
             a = Path(d,"a")
-            a.write_text('\nid\n\n""\n"a\n\nb"\n')
+            a.write_bytes(b'\nid\n\n""\n"a\n\nb"\n')
             self.assertEqual(read(a,["id"],skip_blank=True),{("",):1,("a\n\nb",):1})
             for mode in ([],["--disk"]):
                 with redirect_stdout(io.StringIO()) as out:
@@ -85,10 +86,16 @@ class Separators(unittest.TestCase):
             p = Path(d,"csv")
             for encoding in ("utf-16-le","utf-16-be"):
                 p.write_bytes("id\n123\n".encode(encoding))
-                with self.assertRaisesRegex(ValueError,"left table: NUL.*without a BOM"):
+                expected = ("left table: CSV error.*[Nn][Uu][Ll]" if sys.version_info < (3, 11)
+                            else "left table: NUL.*without a BOM")
+                with self.assertRaisesRegex(ValueError,expected):
                     read(p,["id"],label="left")
             p.write_bytes(b"id\nabc\x00def\n")
-            self.assertEqual(read(p,["id"]),{("abc\x00def",):1})
+            if sys.version_info < (3, 11):
+                with self.assertRaisesRegex(ValueError,"CSV error.*[Nn][Uu][Ll]"):
+                    read(p,["id"])
+            else:
+                self.assertEqual(read(p,["id"]),{("abc\x00def",):1})
 
     def test_header_positions(self):
         from keyfriction import read
